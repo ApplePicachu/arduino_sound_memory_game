@@ -20,6 +20,15 @@ const float FREQ_RATIO = FREQ_MAX / FREQ_MIN;   // = 4
 const float CENTS_CLOSE = 40.0;    // 音分差在此內 => 綠色「接近」
 const float CENTS_NEAR  = 120.0;   // 略高 / 略低的界線
 
+// ---------------- 作弊提示 ----------------
+// 進入「接近」區域時，白燈變暗一下
+const uint8_t       CHEAT_DIM_LEVEL = 235;    // 變暗時的亮度 (0~255)
+const unsigned long CHEAT_DIM_MS    = 50;   // 變暗持續時間 (毫秒)
+
+// ---------------- 待機彩虹流光 ----------------
+const float IDLE_HUE_SPEED  = 60.0;   // 色相流速（度/秒），轉一圈約 6 秒
+const float IDLE_BRIGHTNESS = 0.1;    // 待機亮度（0~1，1 = 全亮）
+
 // ---------------- 狀態 ----------------
 float targetFreq = 0.0;
 float userFreq   = 0.0;
@@ -28,21 +37,21 @@ float userFreq   = 0.0;
 //  基礎工具
 // ============================================================
 void setColor(uint8_t r, uint8_t g, uint8_t b) {
-  analogWrite(PIN_R, r);
-  analogWrite(PIN_G, g/4);
-  analogWrite(PIN_B, b);
+  analogWrite(PIN_R, 255 - r);
+  analogWrite(PIN_G, 255 - g);
+  analogWrite(PIN_B, 255 - b);
 }
 void ledOff()            { setColor(0, 0, 0); }
 void ledWhite(uint8_t v) { setColor(v, v, v); }
 
 bool buttonDown() { return digitalRead(PIN_BTN) == LOW; }
 
-// 等待「按下 -> 放開」的完整動作
+// 等待「按下 -> 放開」的完整動作（待機時 LED 彩虹流光）
 void waitForButton() {
-  while (buttonDown())  delay(5);   // 確定目前是放開的
-  while (!buttonDown()) delay(5);   // 等待按下
-  while (buttonDown())  delay(5);   // 等待放開
-  delay(30);                        // 去彈跳
+  while (buttonDown())  { idleRainbow(); delay(5); }   // 確定目前是放開的
+  while (!buttonDown()) { idleRainbow(); delay(5); }   // 等待按下
+  while (buttonDown())  { idleRainbow(); delay(5); }   // 等待放開
+  delay(30);                                           // 去彈跳
 }
 
 // HSV -> RGB  (h:0~360, s:0~1, v:0~1)
@@ -65,6 +74,12 @@ void setHSV(float h, float s, float v) {
   setColor((uint8_t)((r + m) * 255.0),
            (uint8_t)((g + m) * 255.0),
            (uint8_t)((b + m) * 255.0));
+}
+
+// 待機彩虹流光：色相隨時間連續流動（不佔用額外狀態）
+void idleRainbow() {
+  float hue = fmod(millis() * (IDLE_HUE_SPEED / 1000.0), 360.0);
+  setHSV(hue, 1.0, IDLE_BRIGHTNESS);   // 待機亮度
 }
 
 // 可變電阻 -> 頻率（對數映射，符合人耳聽感）
@@ -164,6 +179,10 @@ void getUserInputPhase() {
   int raw = analogRead(PIN_POT);
   unsigned long lastTone = 0;
 
+  bool wasClose = false;              // 上一圈是否在「接近」區域
+  bool dimming  = false;              // 是否正在變暗
+  unsigned long dimStart = 0;         // 變暗開始時間
+
   while (true) {
     raw = (raw * 7 + analogRead(PIN_POT)) / 8;   // 簡易平滑濾波
     userFreq = potToFreq(raw);
@@ -172,6 +191,21 @@ void getUserInputPhase() {
       tone(PIN_BUZZER, (unsigned int)userFreq);
       lastTone = millis();
     }
+
+    // ---- 作弊提示：進入「接近」區域（綠色區）時白燈變暗 ----
+    float cents   = 1200.0 * log(userFreq / targetFreq) / log(2.0);
+    bool  isClose = (fabs(cents) <= CENTS_CLOSE);
+
+    if (isClose && !wasClose) {                  // 剛進入 → 重新觸發變暗
+      dimStart = millis();
+      dimming  = true;
+    }
+    wasClose = isClose;
+
+    if (dimming && millis() - dimStart >= CHEAT_DIM_MS) {
+      dimming = false;                           // 時間到 → 恢復全亮
+    }
+    ledWhite(dimming ? CHEAT_DIM_LEVEL : 255);
 
     if (buttonDown()) break;
     delay(5);
@@ -226,6 +260,8 @@ void rainbowFlash(unsigned long duration) {
 // ============================================================
 //  階段 4：評分並顯示結果
 // ============================================================
+const unsigned long RESULT_TIMEOUT_MS = 60000;   // 結果畫面停留上限（1 分鐘）
+
 void showResultPhase() {
   float ratio = userFreq / targetFreq;
   float cents = 1200.0 * log(ratio) / log(2.0);
@@ -252,8 +288,16 @@ void showResultPhase() {
   setColor(r, g, b);
   playResultSound(zone);
 
-  // 保持結果顯示，直到按下按鈕
-  while (!buttonDown()) delay(10);
+  // 保持結果顯示，直到按下按鈕；超過 1 分鐘自動回待機
+  unsigned long start = millis();
+  while (!buttonDown()) {
+    if (millis() - start >= RESULT_TIMEOUT_MS) {
+      ledOff();
+      delay(200);
+      return;              // 回 loop 開頭 → waitForButton() 進入待機彩虹流光
+    }
+    delay(10);
+  }
   while (buttonDown())  delay(10);
   ledOff();
   delay(200);

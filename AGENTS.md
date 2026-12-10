@@ -27,7 +27,7 @@ arduino_sound_memory_game/
 ┌─────────────────────────────┐
 │                             │
 ▼                             │
-[IDLE / 等待按鈕]             │
+[IDLE / 等待按鈕（彩虹流光）] │
 │                             │
 │ 按下按鈕                    │
 ▼                             │
@@ -43,7 +43,7 @@ arduino_sound_memory_game/
 ▼                             │
 [顯示結果：顏色 + 音效]       │
 │                             │
-│ 按下按鈕                    │
+│ 按下按鈕 / 等 1 分鐘        │
 └─────────────────────────────┘
 ```
 
@@ -182,14 +182,14 @@ raw = (raw * 7 + analogRead(PIN_POT)) / 8;
 
 ### 3. 按鈕去彈跳
 
-統一用 `waitForButton()` 函式處理完整按壓週期：
+統一用 `waitForButton()` 函式處理完整按壓週期（等待期間同時播放彩虹流光，見第 7 點）：
 
 ```cpp
 void waitForButton() {
-  while (buttonDown())  delay(5);   // 等放開
-  while (!buttonDown()) delay(5);   // 等按下
-  while (buttonDown())  delay(5);   // 等放開
-  delay(30);                        // 額外去彈跳
+  while (buttonDown())  { idleRainbow(); delay(5); }   // 等放開
+  while (!buttonDown()) { idleRainbow(); delay(5); }   // 等按下
+  while (buttonDown())  { idleRainbow(); delay(5); }   // 等放開
+  delay(30);                                           // 額外去彈跳
 }
 ```
 
@@ -206,6 +206,9 @@ void setHSV(float h, float s, float v) { ... }
 使用標準 HSV 六段線性插值公式，輸出到 `analogWrite()`。
 
 > 只在使用時才轉換，避免全域儲存狀態。
+>
+> `setColor()` 以 `255 - v` 輸出，對應**共陽極** RGB LED（腳位拉低才點亮）。
+> 若改用共陰極，需改成直接輸出 `analogWrite(pin, v)`。
 
 ### 5. 彩虹燈：音效驅動跳色
 
@@ -231,14 +234,81 @@ while (millis() - start < duration) {
 - `step - 60` 讓每個音之間留 60ms 空隙，聽起來有「顆粒感」。
 - LED 顏色在整段 step 內保持不變。
 
+### 6. 作弊提示：接近綠色區時白燈變暗
+
+在玩家輸入階段（`getUserInputPhase()`）每圈計算目前音分差，
+若落在與綠色評分相同的「接近」區域，白燈短暫變暗作為提示：
+
+```cpp
+float cents   = 1200.0 * log(userFreq / targetFreq) / log(2.0);
+bool  isClose = (fabs(cents) <= CENTS_CLOSE);
+
+if (isClose && !wasClose) {   // 只在「剛進入」的上升緣觸發
+  dimStart = millis();
+  dimming  = true;
+}
+```
+
+- 變暗 `CHEAT_DIM_MS`（50ms）後自動恢復全亮，期間不影響發聲與評分。
+- 離開再進入會重新觸發，因此反覆進出可反覆變暗。
+- 亮度由 `CHEAT_DIM_LEVEL`（235）控制；判定門檻共用 `CENTS_CLOSE`，
+  調難度時提示範圍會跟著變。
+- 由 `millis()` 差值計時，非阻塞，不需額外 `delay()`。
+
+### 7. 待機彩虹流光
+
+等待開始按鈕時，LED 的色相隨時間**連續流動**（與階段 3 的跳色不同）：
+
+```cpp
+const float IDLE_HUE_SPEED  = 60.0;   // 度/秒，轉一圈約 6 秒
+const float IDLE_BRIGHTNESS = 0.1;    // 待機亮度（0~1）
+
+void idleRainbow() {
+  float hue = fmod(millis() * (IDLE_HUE_SPEED / 1000.0), 360.0);
+  setHSV(hue, 1.0, IDLE_BRIGHTNESS);
+}
+```
+
+- 色相直接由 `millis()` 絕對時間換算，不需要額外狀態，也沒有累積誤差。
+- 在 `waitForButton()` 的三個等待迴圈中每 5ms 呼叫一次，
+  因此按住按鈕時流光仍會繼續。
+- 階段 3 的彩虹是「每個音符硬切一個顏色」；待機流光則是平滑漸變。
+- 流速調整 `IDLE_HUE_SPEED`：調小 = 更慢更柔和（一圈秒數 = 360 / 速度）。
+- 亮度由 `IDLE_BRIGHTNESS`（目前 0.1，越小越暗）控制，不影響進入遊戲後的白光全亮。
+
+### 8. 結果畫面逾時回待機
+
+結果畫面（階段 4）原本無限期等待按鈕，加入 1 分鐘逾時後自動結束，
+回到 `loop()` 開頭的 `waitForButton()`，也就是待機彩虹流光：
+
+```cpp
+const unsigned long RESULT_TIMEOUT_MS = 60000;   // 1 分鐘
+
+unsigned long start = millis();
+while (!buttonDown()) {
+  if (millis() - start >= RESULT_TIMEOUT_MS) {
+    ledOff();
+    delay(200);
+    return;              // 回 loop → 待機
+  }
+  delay(10);
+}
+```
+
+- 計時從結果音效播完、畫面開始靜態顯示時起算。
+- 按鈕仍可隨時提前結束結果畫面；兩條路徑最後都會回到待機。
+- 逾時後需再按一次按鈕才會開始下一輪（與原本待機行為一致）。
+- `millis() - start` 的差值寫法可安全度過溢位。
+
 ---
 
 ## 🧩 函式職責對照
 
 | 函式 | 職責 | 阻塞? |
 |------|------|-------|
-| `setColor(r,g,b)` | 直接設定 RGB PWM | 否 |
+| `setColor(r,g,b)` | 設定 RGB PWM（共陽極反相） | 否 |
 | `setHSV(h,s,v)` | HSV → RGB 並輸出 | 否 |
+| `idleRainbow()` | 待機彩虹流光的單步更新 | 否 |
 | `potToFreq(val)` | ADC → 頻率（對數） | 否 |
 | `randomTargetFreq()` | 產生隨機目標頻率 | 否 |
 | `playNote(f,ms)` | 播放單音（阻塞） | 是 |
@@ -246,8 +316,8 @@ while (millis() - start < duration) {
 | `playTargetPhase()` | 階段 1 | 是 |
 | `getUserInputPhase()` | 階段 2 | 是 |
 | `rainbowFlash(ms)` | 階段 3 | 是 |
-| `showResultPhase()` | 階段 4 | 是 |
-| `waitForButton()` | 等待完整按壓 | 是 |
+| `showResultPhase()` | 階段 4（1 分鐘逾時回待機） | 是 |
+| `waitForButton()` | 等待完整按壓（待機彩虹流光） | 是 |
 
 ---
 
@@ -308,6 +378,8 @@ delay(1100);
 | 評分邏輯 | 把 targetFreq 寫死為 400，轉電阻到 400 附近應顯示綠色 |
 | 按鈕去彈跳 | 快速連按 10 次，確認不會多觸發一輪 |
 | 彩虹跳色 | 確認每 250ms 換色，且顏色與音階對應正確 |
+| 待機流光 | 等待開始時觀察顏色是否平滑循環、轉一圈約 6 秒 |
+| 結果逾時 | 顯示結果後不按按鈕，約 1 分鐘應自動回到待機彩虹流光 |
 | 長時間遊玩 | 連續玩 50 輪，確認 LED 與蜂鳴器不失效 |
 
 ---
